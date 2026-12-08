@@ -6,6 +6,7 @@
 #include <OS.h>
 #include <SupportDefs.h>
 
+#include <pthread.h>
 #include <string>
 
 namespace BPrivate { namespace Network { class BUrlRequest; } }
@@ -44,13 +45,30 @@ typedef struct ssl_st SSL;
 // B_UNSUPPORTED wall on a build without kit-level TLS support, but it's
 // the best available without OpenSSL headers to build against, and costs
 // nothing on a build where the kit's TLS does work.
+//
+// Pipe mode (pipe = true, used by the in-process decoders) bypasses the
+// BAdapterIO buffer: that one keeps the whole live stream in one growing
+// BMallocIO, re-allocated (and copied) as it grows, which after a few minutes
+// slowed the worker until it stopped keeping up with the station. In pipe
+// mode the bytes go through a fixed ring instead and are read sequentially
+// with Read(); a full ring holds the worker back (TCP then holds the
+// station), an empty one holds the reader until bytes come, the stream
+// ends or RequestStop() is called.
 class HttpAudioIO : public BAdapterIO {
 public:
-	explicit HttpAudioIO(const std::string& url);
+	explicit HttpAudioIO(const std::string& url, bool pipe = false);
 	~HttpAudioIO();
 
 	void GetFlags(int32* flags) const;
 	status_t Open();
+
+	// Pipe mode: the next bytes of the stream; 0 at its end, B_INTERRUPTED
+	// after RequestStop(). Other modes: BAdapterIO's.
+	ssize_t Read(void* buffer, size_t size);
+	ssize_t ReadAt(off_t position, void* buffer, size_t size);
+
+	// Wakes every blocked read and the worker; reads return B_INTERRUPTED.
+	void RequestStop();
 
 	const std::string& InitError() const { return fInitError; }
 
@@ -86,6 +104,16 @@ private:
 	SSL* fSsl;
 
 	int32 fStopRequested;
+
+	// pipe mode
+	bool fPipe;
+	uint8* fRing;
+	size_t fRingSize;
+	size_t fRingRead;
+	size_t fRingFill;
+	bool fWorkerDone;
+	pthread_mutex_t fPipeLock;
+	pthread_cond_t fPipeCond;
 };
 
 #endif

@@ -9,6 +9,10 @@
 
 #include <Autolock.h>
 
+#include <pthread.h>
+#include <sys/time.h>
+#include <syslog.h>
+
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -206,6 +210,32 @@ struct RadioPlayer::Session {
 
 	std::string stationName;
 
+#ifdef RWORLDRADIO_EMBEDDED_MP3
+	// Decoded PCM between the decode thread and BSoundPlayer's buffer
+	// thread. The decode thread is the only one that waits for the network;
+	// PlayBufferProc only copies from here, so a late byte from the station
+	// costs nothing as long as this ring has some left. After running dry it
+	// fills back up to prebuffer bytes before playing again (one clean gap
+	// instead of a stutter).
+	uint8* pcm;
+	size_t pcmSize;
+	size_t pcmRead;
+	size_t pcmFill;
+	size_t prebuffer;
+	size_t frameSize;
+	bool buffering;
+	int32 underruns;
+	pthread_mutex_t pcmLock;
+	pthread_cond_t pcmCond;
+	thread_id decodeThread;
+
+	// for reconnecting when the station drops the stream
+	RadioPlayer* owner;
+	uint64 generation;
+	Station station;
+#endif
+	int32 stop;
+
 	// Updated on every PlayBufferProc call, polled from the UI thread via
 	// RadioPlayer::CurrentLevel() for the level meter - an IEEE-754 bit
 	// pattern read/written via atomic_set()/atomic_get() (see FloatToBits/
@@ -223,20 +253,54 @@ struct RadioPlayer::Session {
 		mp3Decoder(NULL),
 		aacDecoder(NULL),
 		sniffIo(NULL),
+		pcm(NULL),
+		pcmSize(0),
+		pcmRead(0),
+		pcmFill(0),
+		prebuffer(0),
+		frameSize(0),
+		buffering(true),
+		underruns(0),
+		decodeThread(-1),
+		owner(NULL),
+		generation(0),
 #endif
+		stop(0),
 		levelBits(0)
 	{
+#ifdef RWORLDRADIO_EMBEDDED_MP3
+		pthread_mutex_init(&pcmLock, NULL);
+		pthread_cond_init(&pcmCond, NULL);
+#endif
 	}
 
-	~Session()
+	// Makes every thread working for this session stop waiting: the
+	// decoders, the network worker, the decode thread. Called as soon as
+	// the session is replaced, ahead of the (detached) teardown.
+	void RequestStop()
 	{
+		atomic_set(&stop, 1);
 #ifdef RWORLDRADIO_EMBEDDED_MP3
-		// Unblock a decoder read that may be waiting on httpIo before
-		// BSoundPlayer::Stop() waits for the play thread that drives it.
 		if (mp3Decoder != NULL)
 			mp3Decoder->RequestStop();
 		if (aacDecoder != NULL)
 			aacDecoder->RequestStop();
+		pthread_mutex_lock(&pcmLock);
+		pthread_cond_broadcast(&pcmCond);
+		pthread_mutex_unlock(&pcmLock);
+#endif
+		if (httpIo != NULL)
+			httpIo->RequestStop();
+	}
+
+	~Session()
+	{
+		RequestStop();
+#ifdef RWORLDRADIO_EMBEDDED_MP3
+		if (decodeThread >= 0) {
+			status_t exitValue;
+			wait_for_thread(decodeThread, &exitValue);
+		}
 #endif
 		// BSoundPlayer::Stop() blocks until its play thread is idle, so this
 		// is safe to do before releasing the track it was reading from.
@@ -264,6 +328,11 @@ struct RadioPlayer::Session {
 		hlsIo = NULL;
 		delete httpIo;
 		httpIo = NULL;
+#ifdef RWORLDRADIO_EMBEDDED_MP3
+		delete[] pcm;
+		pthread_cond_destroy(&pcmCond);
+		pthread_mutex_destroy(&pcmLock);
+#endif
 	}
 };
 
@@ -431,6 +500,8 @@ RadioPlayer::Play(const Station& station)
 		fSession = session;
 		generation = ++fGeneration;
 	}
+	if (old)
+		old->RequestStop();
 	DetachTeardown(old);
 
 	EmitStatus(kConnecting, station.name, "");
@@ -459,6 +530,7 @@ RadioPlayer::Stop()
 		++fGeneration;
 	}
 	if (old) {
+		old->RequestStop();
 		DetachTeardown(old);
 		EmitStatus(kStopped, "", "");
 	}
@@ -513,7 +585,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 	// HLS is left to the BMediaFile path below - its playlist/segment handling
 	// isn't covered by this decoder.
 	if (!IsHlsUrl(streamUrl)) {
-		session->httpIo = new HttpAudioIO(streamUrl);
+		session->httpIo = new HttpAudioIO(streamUrl, true);
 		status_t openErr = session->httpIo->Open();
 		if (openErr != B_OK) {
 			std::string reason = session->httpIo->InitError();
@@ -570,6 +642,29 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 
 		media_raw_audio_format format = session->aacDecoder != NULL
 			? session->aacDecoder->Format() : session->mp3Decoder->Format();
+
+		session->frameSize = BytesPerSample(format.format) * format.channel_count;
+		size_t second = (size_t)format.frame_rate * session->frameSize;
+		if (session->frameSize == 0 || second == 0) {
+			if (IsCurrent(generation))
+				EmitStatus(kError, station.name, "could not decode audio stream");
+			return;
+		}
+		session->pcmSize = 6 * second;
+		session->prebuffer = second * 3 / 2;
+		session->pcm = new uint8[session->pcmSize];
+		session->owner = this;
+		session->generation = generation;
+		session->station = station;
+		session->decodeThread = spawn_thread(&RadioPlayer::DecodeThreadEntry,
+			"radio-decode", B_DISPLAY_PRIORITY, session.Get());
+		if (session->decodeThread < 0) {
+			if (IsCurrent(generation))
+				EmitStatus(kError, station.name, "could not start the decoder");
+			return;
+		}
+		resume_thread(session->decodeThread);
+
 		BSoundPlayer* player = new BSoundPlayer(&format, station.name.c_str(),
 			&RadioPlayer::PlayBufferProc, NULL, session.Get());
 		if (player->InitCheck() != B_OK) {
@@ -741,13 +836,45 @@ RadioPlayer::PlayBufferProc(void* cookie, void* buffer, size_t size,
 
 	size_t producedBytes;
 #ifdef RWORLDRADIO_EMBEDDED_MP3
-	if (session->mp3Decoder != NULL || session->aacDecoder != NULL) {
-		// Embedded decoders yield interleaved 16-bit PCM straight into buffer;
-		// clamp to whole frames so a short final read can't split a frame.
-		size_t got = session->aacDecoder != NULL
-			? session->aacDecoder->Read(buffer, size)
-			: session->mp3Decoder->Read(buffer, size);
-		producedBytes = (got / frameSize) * frameSize;
+	if (session->pcm != NULL) {
+		// Only copy what the decode thread has ready: this thread must
+		// never wait for the network.
+		size_t want = (size / frameSize) * frameSize;
+		size_t got = 0;
+		pthread_mutex_lock(&session->pcmLock);
+		if (session->buffering && session->pcmFill >= session->prebuffer)
+			session->buffering = false;
+		if (!session->buffering) {
+			got = want < session->pcmFill ? want : session->pcmFill;
+			got = (got / frameSize) * frameSize;
+			for (size_t done = 0; done < got;) {
+				size_t run = session->pcmSize - session->pcmRead;
+				if (run > got - done)
+					run = got - done;
+				memcpy(static_cast<uint8*>(buffer) + done,
+					session->pcm + session->pcmRead, run);
+				session->pcmRead = (session->pcmRead + run) % session->pcmSize;
+				done += run;
+			}
+			session->pcmFill -= got;
+			if (got < want) {
+				session->buffering = true;
+				atomic_add(&session->underruns, 1);
+				// a live stream comes in at the rate it plays, so the ring
+				// never builds up past the prebuffer by itself: after each
+				// gap wait for one second more (up to 3/4 of the ring), so
+				// the next stall of the network has that much to bridge
+				size_t second = session->pcmSize / 6;
+				size_t most = session->pcmSize * 3 / 4;
+				if (session->prebuffer + second <= most)
+					session->prebuffer += second;
+				else
+					session->prebuffer = most;
+			}
+		}
+		pthread_cond_broadcast(&session->pcmCond);
+		pthread_mutex_unlock(&session->pcmLock);
+		producedBytes = got;
 	} else
 #endif
 	{
@@ -763,6 +890,89 @@ RadioPlayer::PlayBufferProc(void* cookie, void* buffer, size_t size,
 	size_t producedSamples = producedBytes / sampleSize;
 	atomic_set(&session->levelBits,
 		FloatToBits(PeakLevel(buffer, producedSamples, format.format)));
+}
+
+#ifdef RWORLDRADIO_EMBEDDED_MP3
+namespace {
+
+void
+WaitOn(pthread_cond_t* cond, pthread_mutex_t* lock, bigtime_t timeout)
+{
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	bigtime_t until = (bigtime_t)now.tv_sec * 1000000 + now.tv_usec + timeout;
+	struct timespec when;
+	when.tv_sec = until / 1000000;
+	when.tv_nsec = (until % 1000000) * 1000;
+	pthread_cond_timedwait(cond, lock, &when);
+}
+
+} // namespace
+#endif
+
+/*!	Decodes the stream into the session's PCM ring, as far ahead as the ring
+	allows. When the station ends the stream (or the connection dies), plays
+	the station again: a radio should not just fall silent.
+*/
+status_t
+RadioPlayer::DecodeThreadEntry(void* cookie)
+{
+#ifdef RWORLDRADIO_EMBEDDED_MP3
+	Session* session = static_cast<Session*>(cookie);
+	bigtime_t started = system_time();
+	int32 reportedUnderruns = 0;
+	uint8 chunk[8192];
+
+	while (atomic_get(&session->stop) == 0) {
+		size_t got = session->aacDecoder != NULL
+			? session->aacDecoder->Read(chunk, sizeof(chunk))
+			: session->mp3Decoder->Read(chunk, sizeof(chunk));
+		got = (got / session->frameSize) * session->frameSize;
+		if (got == 0)
+			break;
+
+		pthread_mutex_lock(&session->pcmLock);
+		size_t done = 0;
+		while (done < got && atomic_get(&session->stop) == 0) {
+			if (session->pcmFill == session->pcmSize) {
+				WaitOn(&session->pcmCond, &session->pcmLock, 100000);
+				continue;
+			}
+			size_t write = (session->pcmRead + session->pcmFill)
+				% session->pcmSize;
+			size_t run = session->pcmSize - write;
+			if (run > session->pcmSize - session->pcmFill)
+				run = session->pcmSize - session->pcmFill;
+			if (run > got - done)
+				run = got - done;
+			memcpy(session->pcm + write, chunk + done, run);
+			session->pcmFill += run;
+			done += run;
+		}
+		pthread_mutex_unlock(&session->pcmLock);
+
+		int32 underruns = atomic_get(&session->underruns);
+		if (underruns != reportedUnderruns) {
+			syslog(LOG_INFO, "rworldradio: ran out of audio %d times, "
+				"buffering", (int)underruns);
+			reportedUnderruns = underruns;
+		}
+	}
+
+	if (atomic_get(&session->stop) != 0)
+		return B_OK;
+
+	syslog(LOG_INFO, "rworldradio: stream ended, connecting again");
+	// a station that keeps failing at once is not hammered
+	bigtime_t pause = system_time() - started < 10000000 ? 3000000 : 500000;
+	for (bigtime_t waited = 0; waited < pause
+			&& atomic_get(&session->stop) == 0; waited += 100000)
+		snooze(100000);
+	RadioPlayer* owner = session->owner;
+	if (atomic_get(&session->stop) == 0 && owner->IsCurrent(session->generation))
+		owner->Play(session->station);
+#endif
+	return B_OK;
 }
 
 float

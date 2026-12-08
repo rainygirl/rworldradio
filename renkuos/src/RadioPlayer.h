@@ -89,6 +89,7 @@ private:
 
 	static status_t SetupThreadEntry(void* cookie);
 	static status_t TeardownThreadEntry(void* cookie);
+	static status_t DecodeThreadEntry(void* cookie);
 	void RunSetup(SessionPtr session, Station station, uint64 generation);
 	static void PlayBufferProc(void* cookie, void* buffer, size_t size,
 		const media_raw_audio_format& format);

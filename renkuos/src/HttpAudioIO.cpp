@@ -9,6 +9,10 @@
 #include <UrlProtocolRoster.h>
 #include <UrlRequest.h>
 
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <syslog.h>
+
 #ifdef HAIKU_HAS_OPENSSL
 #include <NetworkAddress.h>
 #include <Socket.h>
@@ -28,6 +32,25 @@ namespace {
 // Same rationale as HlsAdapterIO's timeout - how long Open() waits for the
 // first bytes before giving up.
 const bigtime_t kHttpAudioTimeout = 20000000;
+
+// Pipe mode ring: about a minute of a 128 kbit/s station.
+const size_t kPipeRingSize = 1024 * 1024;
+
+// A connection that delivers nothing for this long is dead (a silently
+// stalled TCP stream otherwise blocks the worker forever).
+const int kStreamReadTimeoutSeconds = 15;
+
+void
+WaitOn(pthread_cond_t* cond, pthread_mutex_t* lock, bigtime_t timeout)
+{
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	bigtime_t until = (bigtime_t)now.tv_sec * 1000000 + now.tv_usec + timeout;
+	struct timespec when;
+	when.tv_sec = until / 1000000;
+	when.tv_nsec = (until % 1000000) * 1000;
+	pthread_cond_timedwait(cond, lock, &when);
+}
 }
 
 class HttpAudioIO::Sink : public BDataIO {
@@ -45,7 +68,7 @@ private:
 	HttpAudioIO* fOwner;
 };
 
-HttpAudioIO::HttpAudioIO(const std::string& url)
+HttpAudioIO::HttpAudioIO(const std::string& url, bool pipe)
 	:
 	BAdapterIO(B_MEDIA_STREAMING | B_MEDIA_SEEKABLE, kHttpAudioTimeout),
 	fUrl(url),
@@ -58,11 +81,37 @@ HttpAudioIO::HttpAudioIO(const std::string& url)
 	fRequest(NULL),
 	fSocket(NULL),
 	fSsl(NULL),
-	fStopRequested(0)
+	fStopRequested(0),
+	fPipe(pipe),
+	fRing(NULL),
+	fRingSize(0),
+	fRingRead(0),
+	fRingFill(0),
+	fWorkerDone(false)
 {
+	pthread_mutex_init(&fPipeLock, NULL);
+	pthread_cond_init(&fPipeCond, NULL);
+	if (fPipe) {
+		fRing = new uint8[kPipeRingSize];
+		fRingSize = kPipeRingSize;
+	}
 }
 
 HttpAudioIO::~HttpAudioIO()
+{
+	RequestStop();
+	if (fWorkerThread >= 0) {
+		status_t exitValue;
+		wait_for_thread(fWorkerThread, &exitValue);
+	}
+	delete_sem(fInitSem);
+	pthread_cond_destroy(&fPipeCond);
+	pthread_mutex_destroy(&fPipeLock);
+	delete[] fRing;
+}
+
+void
+HttpAudioIO::RequestStop()
 {
 	atomic_set(&fStopRequested, 1);
 	{
@@ -70,19 +119,65 @@ HttpAudioIO::~HttpAudioIO()
 		if (fRequest != NULL)
 			fRequest->Stop();
 #ifdef HAIKU_HAS_OPENSSL
-		// Closing the socket out from under the worker thread is what
-		// actually unblocks a pending SSL_read() - OpenSSL has no separate
-		// cancellation call, and there's no clean way to interrupt just
-		// the read without tearing down the connection it's reading from.
+		// Shutting the socket down out from under the worker thread is
+		// what unblocks a pending SSL_read() - OpenSSL has no separate
+		// cancellation call. shutdown() rather than close(): it wakes a
+		// blocked recv() for sure, and the worker still owns (and later
+		// deletes) the socket.
 		if (fSocket != NULL)
-			fSocket->Disconnect();
+			shutdown(fSocket->Socket(), SHUT_RDWR);
 #endif
 	}
-	if (fWorkerThread >= 0) {
-		status_t exitValue;
-		wait_for_thread(fWorkerThread, &exitValue);
+	pthread_mutex_lock(&fPipeLock);
+	pthread_cond_broadcast(&fPipeCond);
+	pthread_mutex_unlock(&fPipeLock);
+}
+
+ssize_t
+HttpAudioIO::Read(void* buffer, size_t size)
+{
+	if (!fPipe)
+		return BAdapterIO::Read(buffer, size);
+	if (size == 0)
+		return 0;
+
+	pthread_mutex_lock(&fPipeLock);
+	bigtime_t waitStart = system_time();
+	bool reported = false;
+	while (fRingFill == 0 && !fWorkerDone
+		&& atomic_get(&fStopRequested) == 0) {
+		WaitOn(&fPipeCond, &fPipeLock, 100000);
+		if (!reported && system_time() - waitStart > 2000000) {
+			syslog(LOG_INFO, "rworldradio: no stream data for 2 s");
+			reported = true;
+		}
 	}
-	delete_sem(fInitSem);
+	if (atomic_get(&fStopRequested) != 0) {
+		pthread_mutex_unlock(&fPipeLock);
+		return B_INTERRUPTED;
+	}
+	size_t count = size < fRingFill ? size : fRingFill;
+	for (size_t done = 0; done < count;) {
+		size_t run = fRingSize - fRingRead;
+		if (run > count - done)
+			run = count - done;
+		memcpy((uint8*)buffer + done, fRing + fRingRead, run);
+		fRingRead = (fRingRead + run) % fRingSize;
+		done += run;
+	}
+	fRingFill -= count;
+	pthread_cond_broadcast(&fPipeCond);
+	pthread_mutex_unlock(&fPipeLock);
+	return count;
+}
+
+ssize_t
+HttpAudioIO::ReadAt(off_t position, void* buffer, size_t size)
+{
+	// pipe mode is a sequential stream: the position is not used
+	if (fPipe)
+		return Read(buffer, size);
+	return BAdapterIO::ReadAt(position, buffer, size);
 }
 
 void
@@ -114,7 +209,14 @@ HttpAudioIO::Open()
 status_t
 HttpAudioIO::WorkerThreadEntry(void* cookie)
 {
-	static_cast<HttpAudioIO*>(cookie)->RunWorker();
+	HttpAudioIO* io = static_cast<HttpAudioIO*>(cookie);
+	io->RunWorker();
+	pthread_mutex_lock(&io->fPipeLock);
+	io->fWorkerDone = true;
+	pthread_cond_broadcast(&io->fPipeCond);
+	pthread_mutex_unlock(&io->fPipeLock);
+	if (io->fPipe && atomic_get(&io->fStopRequested) == 0)
+		syslog(LOG_INFO, "rworldradio: the station closed the stream");
 	return B_OK;
 }
 
@@ -135,6 +237,32 @@ HttpAudioIO::WriteChunk(const void* buffer, size_t size)
 {
 	if (atomic_get(&fStopRequested) != 0)
 		return B_INTERRUPTED;
+	if (fPipe) {
+		const uint8* bytes = static_cast<const uint8*>(buffer);
+		size_t done = 0;
+		pthread_mutex_lock(&fPipeLock);
+		while (done < size && atomic_get(&fStopRequested) == 0) {
+			if (fRingFill == fRingSize) {
+				// the reader is behind: wait for room (TCP holds the rest)
+				WaitOn(&fPipeCond, &fPipeLock, 100000);
+				continue;
+			}
+			size_t write = (fRingRead + fRingFill) % fRingSize;
+			size_t run = fRingSize - write;
+			if (run > fRingSize - fRingFill)
+				run = fRingSize - fRingFill;
+			if (run > size - done)
+				run = size - done;
+			memcpy(fRing + write, bytes + done, run);
+			fRingFill += run;
+			done += run;
+			pthread_cond_broadcast(&fPipeCond);
+		}
+		pthread_mutex_unlock(&fPipeLock);
+		if (done > 0)
+			ReleaseInitOnce(true);
+		return done > 0 ? (ssize_t)done : B_INTERRUPTED;
+	}
 	ssize_t written = fInputAdapter->Write(buffer, size);
 	if (written > 0)
 		ReleaseInitOnce(true);
@@ -190,6 +318,9 @@ HttpAudioIO::RunWorkerOpenSsl()
 			ReleaseInitOnce(false, "could not connect: " + std::string(strerror(err)));
 			return;
 		}
+		struct timeval readTimeout = { kStreamReadTimeoutSeconds, 0 };
+		setsockopt(socket->Socket(), SOL_SOCKET, SO_RCVTIMEO, &readTimeout,
+			sizeof(readTimeout));
 
 		// TLS only for https; a plain http target (initial or via redirect)
 		// uses the raw socket with ssl left NULL.
