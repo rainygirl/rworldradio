@@ -1,0 +1,25 @@
+name		rworldradio
+version		@VERSION@
+architecture	@ARCH@
+summary		"Internet radio player with a bundled worldwide station list"
+description	"R World Radio is a native BeAPI internet radio player. It ships its own station dataset grouped by country and plays streams in-process, including HLS and MPEG-TS sources."
+packager	"RENKU <renku@localhost>"
+vendor		"RENKU"
+copyrights {
+	"2026 Lee JunHaeng"
+}
+licenses {
+	"MIT"
+}
+provides {
+	rworldradio = @PROVIDES_VERSION@
+	app:RWorldRadio = @PROVIDES_VERSION@
+}
+requires {
+	haiku
+	lib:libcrypto
+	lib:libssl
+}
+urls {
+	"https://github.com/rainygirl/rworldradio"
+}
