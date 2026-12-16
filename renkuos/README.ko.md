@@ -43,6 +43,27 @@ make                 # -> objects.<arch>-<compiler>-release/rworldradio
 
 arm64 네이티브 빌드에는 makefile-engine이 없으므로 `./build-arm64.sh`를 씁니다.
 
+### pkgman 패키지 크로스 빌드
+
+arm64와 x86_64 패키지는 Docker가 있는 작업용 컴퓨터에서, RenkuOS 빌드 트리(gcc
+13)가 들어 있는 컨테이너로 빌드합니다. 필요한 컨테이너와 경로는 각 스크립트
+맨 위에 적혀 있습니다.
+
+```sh
+tools/cross-build.sh arm64     # -> dist/arm64/rworldradio (리소스 포함)
+tools/cross-build.sh x86_64    # -> dist/x86_64/rworldradio
+tools/make-hpkg.sh arm64       # -> dist/rworldradio-<version>-arm64.hpkg
+tools/make-hpkg.sh x86_64      # -> dist/rworldradio-<version>-x86_64.hpkg
+```
+
+버전은 `packaging/VERSION`(또는 두 번째 인자)에서, 패키지 설명은
+`packaging/PackageInfo.in`에서 가져옵니다. `src/app.rdef`의 `app_version`도 같이
+맞춰 주세요. 방송국 목록은 `../shared/data`에서 가져옵니다. `cross-build.sh`는
+C++ 언와인더를 자체적으로 품은 프로그램(libgcc가 고쳐지지 않은 크로스 gcc로
+빌드한 것으로, C++ 예외가 잡히지 않습니다)을 거부하고, 빌드 날짜를 마지막
+커밋 시각으로 고정하므로 깨끗한 체크아웃에서 다시 빌드하면 같은 바이트가
+나옵니다.
+
 ## 방송국 목록 최신 상태로 유지하기
 
 ```sh
