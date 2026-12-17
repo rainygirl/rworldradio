@@ -89,16 +89,28 @@ COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$D" . \
 	| docker exec -i "$CONTAINER" tar xf - --no-same-owner -C "$REMOTE/root"
 # The Linux build of `package` reads file attributes from the build tree's
 # attribute emulation, $GENERATED/attributes/<inode>/, which keeps the
-# attributes of files deleted without rm_attrs: a new file that gets such an
-# inode would carry a stranger's BEOS:TYPE into the package. The staged files
-# have none of their own, so whatever is kept under their inodes is cleared
-# before and after.
+# attributes of deleted files: a new file that gets such an inode would carry
+# a stranger's BEOS:TYPE into the package. So the tool runs with a private
+# copy of its libraries whose emulation uses an empty directory of this run:
+# the package carries no file attributes, and the shared database is neither
+# read nor changed. The path in the library is replaced by one of the same
+# length.
+docker exec -i "$CONTAINER" sh -s "$(dirname "$PACKAGE_TOOL")/../../../../lib" "$REMOTE" <<'EOS'
+set -e
+mkdir -p "$2/lib" && cp "$1"/*.so "$2/lib/"
+old=$(grep -ao '/[[:alnum:]/._-]*/attributes' "$2/lib/libroot_build.so" | head -1)
+new="$2/a"; while [ ${#new} -lt ${#old} ]; do new="${new}a"; done
+[ -n "$old" ] && [ ${#new} -eq ${#old} ] || { echo "cannot redirect $old" >&2; exit 1; }
+OLD=$old NEW=$new perl -0777 -pi -e 's/\Q$ENV{OLD}\E\0/$ENV{NEW}\0/' "$2/lib/libroot_build.so"
+grep -q "$new" "$2/lib/libroot_build.so" && mkdir "$new"
+EOS
 docker exec "$CONTAINER" sh -c "
 	set -e
-	clear_attrs() { find '$REMOTE/root' -exec stat -c %i {} + | while read i; do case \$i in *[!0-9]*|'') ;; *) rm -rf '$GENERATED/attributes/'\$i ;; esac; done; }
-	clear_attrs
-	export LD_LIBRARY_PATH=$GENERATED/objects/linux/lib
+	export LD_LIBRARY_PATH='$REMOTE/lib'
 	cd '$REMOTE/root' && '$PACKAGE_TOOL' create -q -z $COMPRESSION '../$FILE'
-	clear_attrs"
+	if '$PACKAGE_TOOL' list -a '../$FILE' | grep -q '^ *<'; then
+		echo 'the package has file attributes:' >&2
+		'$PACKAGE_TOOL' list -a '../$FILE' | grep -B1 '^ *<' >&2; exit 1
+	fi"
 docker cp "$CONTAINER:$REMOTE/$FILE" "$HERE/dist/$FILE"
 echo "$HERE/dist/$FILE"
