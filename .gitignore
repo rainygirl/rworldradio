@@ -4,3 +4,6 @@ __pycache__/
 *.swp
 # Claude Code's per-user settings: a local permission allowlist with absolute paths.
 .claude/settings.local.json
+
+# agent notes stay local
+AGENTS*.md
