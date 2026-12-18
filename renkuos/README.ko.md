@@ -45,7 +45,7 @@ arm64 네이티브 빌드에는 makefile-engine이 없으므로 `./build-arm64.s
 
 ### pkgman 패키지 크로스 빌드
 
-arm64와 x86_64 패키지는 Docker가 있는 작업용 컴퓨터에서, RenkuOS 빌드 트리(gcc
+arm64, x86_64, x86_gcc2 패키지는 Docker가 있는 작업용 컴퓨터에서, RenkuOS 빌드 트리(gcc
 13)가 들어 있는 컨테이너로 빌드합니다. 필요한 컨테이너와 경로는 각 스크립트
 맨 위에 적혀 있습니다.
 
@@ -54,6 +54,8 @@ tools/cross-build.sh arm64     # -> dist/arm64/rworldradio (리소스 포함)
 tools/cross-build.sh x86_64    # -> dist/x86_64/rworldradio
 tools/make-hpkg.sh arm64       # -> dist/rworldradio-<version>-arm64.hpkg
 tools/make-hpkg.sh x86_64      # -> dist/rworldradio-<version>-x86_64.hpkg
+tools/cross-build.sh x86       # -> dist/x86/rworldradio (x86_gcc2 하이브리드)
+tools/make-hpkg.sh x86         # -> dist/rworldradio_x86-<version>-x86_gcc2.hpkg
 ```
 
 버전은 `packaging/VERSION`(또는 두 번째 인자)에서, 패키지 설명은

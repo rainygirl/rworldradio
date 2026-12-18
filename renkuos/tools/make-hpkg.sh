@@ -3,10 +3,12 @@
 # resources attached), the station list in ../shared/data, and the READMEs,
 # LICENSE and THIRD-PARTY-NOTICES.md of this checkout:
 #
-#   tools/make-hpkg.sh arm64|x86_64 [version]
+#   tools/make-hpkg.sh arm64|x86_64|x86 [version]
 #
 # The version defaults to packaging/VERSION. Writes
-# dist/rworldradio-<version>-<arch>.hpkg with the Linux build of RenkuOS's
+# dist/rworldradio-<version>-<arch>.hpkg (for x86, the x86_gcc2 hybrid's
+# secondary architecture: dist/rworldradio_x86-<version>-x86_gcc2.hpkg,
+# requiring the _x86 libraries) with the Linux build of RenkuOS's
 # `package` tool in a container. The package holds
 #
 #   apps/RWorldRadio/RWorldRadio                   the program
@@ -35,8 +37,9 @@ NAME=rworldradio
 DATA="$HERE/../shared/data"
 
 case "$ARCH" in
-	arm64|x86_64) ;;
-	*) echo "usage: $0 arm64|x86_64 [version]" >&2; exit 1 ;;
+	arm64|x86_64) PKGARCH=$ARCH ;;
+	x86) PKGARCH=x86_gcc2; NAME=rworldradio_x86 ;;
+	*) echo "usage: $0 arm64|x86_64|x86 [version]" >&2; exit 1 ;;
 esac
 case "$VERSION" in
 	*-*) ;;
@@ -61,7 +64,7 @@ RDEF_VERSION=$(awk '
 [ "$RDEF_VERSION" = "${VERSION%-*}" ] \
 	|| echo "$0: warning: src/app.rdef says $RDEF_VERSION, the package ${VERSION%-*}" >&2
 
-FILE="$NAME-$VERSION-$ARCH.hpkg"
+FILE="$NAME-$VERSION-$PKGARCH.hpkg"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rworldradio-hpkg.XXXXXX")"
 REMOTE="/tmp/rworldradio-hpkg.$$"
 trap 'rm -rf "$STAGE"; docker exec "$CONTAINER" rm -rf "$REMOTE" 2> /dev/null' EXIT
@@ -79,9 +82,24 @@ find "$D" -type d -exec chmod 755 {} +
 find "$D" -type f -exec chmod 644 {} +
 chmod 755 "$D/apps/RWorldRadio/RWorldRadio"
 
-awk -v version="$VERSION" -v provides="${VERSION%-*}" -v arch="$ARCH" '{
+# For x86 the package is the secondary architecture's: named rworldradio_x86,
+# providing rworldradio too, and needing the _x86 system and OpenSSL.
+awk -v version="$VERSION" -v provides="${VERSION%-*}" -v arch="$PKGARCH" \
+	-v secondary="$([ "$ARCH" = x86 ] && echo x86)" '{
 		gsub(/@VERSION@/, version); gsub(/@PROVIDES_VERSION@/, provides)
-		gsub(/@ARCH@/, arch); print
+		gsub(/@ARCH@/, arch)
+		if (secondary != "") {
+			if ($1 == "name") $0 = "name\t\trworldradio_x86"
+			if ($1 == "provides") {
+				print; print "\trworldradio_x86 = " provides; next
+			}
+			if ($1 == "requires") requires = 1
+			else if (requires && $1 == "}") {
+				requires = 0; print
+				print "replaces {"; print "\trworldradio"; print "}"; next
+			} else if (requires) $0 = $0 "_x86"
+		}
+		print
 	}' "$HERE/packaging/PackageInfo.in" > "$D/.PackageInfo"
 
 docker exec "$CONTAINER" mkdir -p "$REMOTE/root"

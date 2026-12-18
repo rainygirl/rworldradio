@@ -45,8 +45,8 @@ The arm64 native build has no makefile-engine; use `./build-arm64.sh` there.
 
 ### Cross-building the pkgman packages
 
-The arm64 and x86_64 packages are built on a workstation with Docker, in
-containers that hold a RenkuOS build tree (gcc 13; see the top of each script
+The arm64, x86_64 and x86_gcc2 packages are built on a workstation with Docker,
+in containers that hold a RenkuOS build tree (gcc 13; see the top of each script
 for the containers and paths it expects):
 
 ```sh
@@ -54,6 +54,8 @@ tools/cross-build.sh arm64     # -> dist/arm64/rworldradio, resources attached
 tools/cross-build.sh x86_64    # -> dist/x86_64/rworldradio
 tools/make-hpkg.sh arm64       # -> dist/rworldradio-<version>-arm64.hpkg
 tools/make-hpkg.sh x86_64      # -> dist/rworldradio-<version>-x86_64.hpkg
+tools/cross-build.sh x86       # -> dist/x86/rworldradio (x86_gcc2 hybrid)
+tools/make-hpkg.sh x86         # -> dist/rworldradio_x86-<version>-x86_gcc2.hpkg
 ```
 
 The version comes from `packaging/VERSION` (or a second argument), the package

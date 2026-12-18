@@ -1,19 +1,24 @@
 #!/bin/sh
-# Cross-compile rworldradio for x86_64 or arm64 RenkuOS (Haiku) on a
-# workstation with Docker, producing dist/<arch>/rworldradio with its
-# resources (src/app.rdef) attached - the program tools/make-hpkg.sh packages
-# as apps/RWorldRadio/RWorldRadio. Nothing has to run on Haiku itself.
-# x86_gcc2 is still built natively with make. Both builds use a RenkuOS build
-# tree inside a local Docker container, gcc 13:
+# Cross-compile rworldradio for x86_64, arm64 or the x86_gcc2 hybrid's x86
+# secondary architecture on a workstation with Docker, producing
+# dist/<arch>/rworldradio with its resources (src/app.rdef) attached - the
+# program tools/make-hpkg.sh packages as apps/RWorldRadio/RWorldRadio.
+# Nothing has to run on Haiku itself (x86_gcc2 can also still be built
+# natively with `setarch x86 make`). All builds use a RenkuOS build tree
+# inside a local Docker container, gcc 13:
 #
 #   tools/cross-build.sh arm64     the arm64 tree (haiku-builder)
 #   tools/cross-build.sh x86_64    an x86_64 sysroot (haiku-chromium)
+#   tools/cross-build.sh x86       the x86_gcc2h tree (vaio-p-builder), the
+#                                  secondary x86 compiler; dist/x86/
 #
 #   ARM64_CONTAINER   default haiku-builder
 #   ARM64_GENERATED   default /root/renku-arm64-work/generated.arm64
 #   X64_CONTAINER     default haiku-chromium
 #   X64_SYSROOT       default /root/sysroot-x64
 #   X64_CXX           default /root/gen-x64/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++
+#   X86_CONTAINER     default vaio-p-builder
+#   X86_GENERATED     default /vaio-p/work/generated.x86_gcc2h
 #
 # The cross gcc must link C++ programs against libgcc_s's unwinder, as
 # RenkuOS's own gcc does: a toolchain whose libgcc.a still carries the
@@ -43,13 +48,15 @@ ARM64_GENERATED="${ARM64_GENERATED:-/root/renku-arm64-work/generated.arm64}"
 X64_CONTAINER="${X64_CONTAINER:-haiku-chromium}"
 X64_SYSROOT="${X64_SYSROOT:-/root/sysroot-x64}"
 X64_CXX="${X64_CXX:-/root/gen-x64/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+X86_CONTAINER="${X86_CONTAINER:-vaio-p-builder}"
+X86_GENERATED="${X86_GENERATED:-/vaio-p/work/generated.x86_gcc2h}"
 if [ -z "${SOURCE_DATE_EPOCH+set}" ]; then
 	SOURCE_DATE_EPOCH=$(git -C "$HERE" log -1 --format=%ct -- . 2>/dev/null || true)
 fi
 
 case "$ARCH" in
-	arm64|x86_64) ;;
-	*) echo "usage: $0 x86_64|arm64" >&2; exit 1 ;;
+	arm64|x86_64|x86) ;;
+	*) echo "usage: $0 x86_64|arm64|x86" >&2; exit 1 ;;
 esac
 
 require_container() {
@@ -91,6 +98,53 @@ x86_64)
 				-lbe -ltracker -lnetwork -lbnetapi -lmedia -lssl -lcrypto >&2
 			tar cf - rworldradio
 			cd /; rm -rf \$W" \
+		| tar xf - -C "$OUT"
+	;;
+x86)
+	# The secondary x86 compiler of an x86_gcc2 hybrid tree, against the
+	# haiku_x86 libraries (lib/x86), the shared headers and OpenSSL 3's x86
+	# packages; the gcc 13 runtime comes from the tree's gcc_x86_syslibs.
+	# develop/lib/x86 holds relative links into lib/x86 of another package,
+	# so the sysroot is real directories with both in their usual places.
+	require_container "$X86_CONTAINER"
+	GEN="$X86_GENERATED"
+	P="$GEN/objects/haiku/x86_gcc2/packaging/packages_build/regular"
+	WORK="/tmp/rworldradio-cross-x86-$$"
+	sources | docker exec -i -e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" "$X86_CONTAINER" sh -c "
+			set -e
+			[ -n \"\$SOURCE_DATE_EPOCH\" ] || unset SOURCE_DATE_EPOCH
+			mkdir -p $WORK && cd $WORK && tar xf -
+			TOOLS=\$(ls -d $GEN/objects/linux/*/release/tools | head -1)
+			PKG=\$TOOLS/package/package; [ -x \$PKG ] || PKG=\$TOOLS/package
+			export LD_LIBRARY_PATH=$GEN/objects/linux/lib
+			mkdir -p $WORK/ext
+			for p in gcc_x86_syslibs_devel gcc_x86_syslibs openssl3_x86_devel openssl3_x86; do
+				\$PKG extract -C $WORK/ext \$(ls $GEN/download/\$p-*.hpkg | head -1) >&2
+			done
+			unset LD_LIBRARY_PATH
+			S=$WORK/sysroot/boot/system
+			mkdir -p \$S/develop/lib
+			ln -sfn $P/hpkg_-haiku_devel.hpkg/contents/develop/headers \$S/develop/headers
+			cp -a $P/hpkg_-haiku_x86_devel.hpkg/contents/develop/lib/x86 \$S/develop/lib/
+			ln -sfn $P/hpkg_-haiku_x86.hpkg/contents/lib \$S/lib
+			X86DEV=$P/hpkg_-haiku_x86_devel.hpkg/contents/develop
+			H=\$S/develop/headers
+			CXX=\"$GEN/cross-tools-x86/bin/i586-pc-haiku-g++ --sysroot=$WORK/sysroot\"
+			for s in $SRCS; do
+				\$CXX -c src/\$s.cpp $CXXFLAGS -DHAIKU_BURL_HAS_BOOL_CTOR -Isrc \
+					-I\$X86DEV/headers -I$WORK/ext/develop/headers/x86 \
+					-I\$H/private/netservices \
+					-I\$H/private/media/experimental \
+					-I\$H/private/shared -o \$s.o >&2
+			done
+			\$CXX -o rworldradio *.o -Xlinker -soname=_APP_ \
+				\$S/develop/lib/x86/libnetservices.a \$S/develop/lib/x86/libshared.a \
+				-B\$S/develop/lib/x86/ -L\$S/develop/lib/x86 \
+				-L$WORK/ext/develop/lib/x86 -L$WORK/ext/lib/x86 \
+				-lbe -ltracker -lnetwork -lbnetapi -lmedia -lssl -lcrypto \
+				-lstdc++ -lgcc_s >&2
+			tar cf - rworldradio
+			cd /; rm -rf $WORK" \
 		| tar xf - -C "$OUT"
 	;;
 arm64)
