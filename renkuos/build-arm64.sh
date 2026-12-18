@@ -9,7 +9,7 @@ set -e
 OBJDIR=objects.arm64-release
 mkdir -p "$OBJDIR"
 
-SRCS="main App MainWindow LevelMeterView RadioPlayer StationCache NetworkFetch DataSetRepository JsonValue M3u8Parser TsDemuxer HlsAdapterIO HttpAudioIO HttpClient Mp3StreamDecoder AacStreamDecoder StreamSniffer"
+SRCS="main App MainWindow Favorites LevelMeterView RadioPlayer StationCache NetworkFetch DataSetRepository JsonValue M3u8Parser TsDemuxer HlsAdapterIO HttpAudioIO HttpClient Mp3StreamDecoder AacStreamDecoder StreamSniffer"
 
 INC="-Isrc -I/boot/system/develop/headers/private/netservices -I/boot/system/develop/headers/private/media/experimental -I/boot/system/develop/headers/private/shared"
 

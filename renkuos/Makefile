@@ -7,6 +7,7 @@ SRCS = \
 	src/main.cpp \
 	src/App.cpp \
 	src/MainWindow.cpp \
+	src/Favorites.cpp \
 	src/LevelMeterView.cpp \
 	src/RadioPlayer.cpp \
 	src/StationCache.cpp \

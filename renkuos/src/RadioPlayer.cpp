@@ -228,13 +228,20 @@ struct RadioPlayer::Session {
 	pthread_mutex_t pcmLock;
 	pthread_cond_t pcmCond;
 	thread_id decodeThread;
+#endif
 
 	// for reconnecting when the station drops the stream
 	RadioPlayer* owner;
 	uint64 generation;
 	Station station;
-#endif
+
 	int32 stop;
+
+	// Set once the session plays (MarkPlaying); from then on lastAudio is
+	// the system_time() of the last buffer that had audio in it, which the
+	// watch thread compares with now to see a stalled stream.
+	int32 playing;
+	int64 lastAudio;
 
 	// Updated on every PlayBufferProc call, polled from the UI thread via
 	// RadioPlayer::CurrentLevel() for the level meter - an IEEE-754 bit
@@ -262,10 +269,12 @@ struct RadioPlayer::Session {
 		buffering(true),
 		underruns(0),
 		decodeThread(-1),
+#endif
 		owner(NULL),
 		generation(0),
-#endif
 		stop(0),
+		playing(0),
+		lastAudio(0),
 		levelBits(0)
 	{
 #ifdef RWORLDRADIO_EMBEDDED_MP3
@@ -428,16 +437,59 @@ struct TeardownArgs {
 
 } // namespace
 
+namespace {
+
+// No audio for this long from a session that was playing: the stream is
+// taken for lost (a station that drops the connection, a network that went
+// away under an open socket). Long enough for a slow HLS segment.
+const bigtime_t kStallTimeout = 8000000;
+
+// Playing this long after a reconnect counts as back: the next loss starts
+// the backoff from 1 s again. Shorter than that, a station that plays a
+// moment and drops again keeps backing off instead of being hammered.
+const bigtime_t kSteadyTime = 20000000;
+
+// Seconds to wait before reconnect attempt 1, 2, 3, ...: 1, 2, 4, 8, 16,
+// then 30 s for as long as it takes.
+int32
+BackoffSeconds(int32 attempt)
+{
+	static const int32 kSteps[] = { 1, 2, 4, 8, 16 };
+	if (attempt < 1)
+		attempt = 1;
+	if (attempt <= 5)
+		return kSteps[attempt - 1];
+	return 30;
+}
+
+} // namespace
+
 RadioPlayer::RadioPlayer(const BMessenger& statusTarget)
 	:
 	fStatusTarget(statusTarget),
-	fGeneration(0)
+	fGeneration(0),
+	fActive(false),
+	fHasPlayed(false),
+	fAttempt(0),
+	fRetryAt(0),
+	fPlayingSince(0),
+	fWatchThread(-1),
+	fQuit(0)
 {
+	fWatchThread = spawn_thread(&RadioPlayer::WatchThreadEntry,
+		"radio-watch", B_LOW_PRIORITY, this);
+	if (fWatchThread >= 0)
+		resume_thread(fWatchThread);
 }
 
 RadioPlayer::~RadioPlayer()
 {
 	Stop();
+	atomic_set(&fQuit, 1);
+	if (fWatchThread >= 0) {
+		status_t exitValue;
+		wait_for_thread(fWatchThread, &exitValue);
+	}
 }
 
 bool
@@ -455,6 +507,20 @@ RadioPlayer::EmitStatus(State state, const std::string& stationName,
 	msg.AddInt32("state", static_cast<int32>(state));
 	msg.AddString("station", stationName.c_str());
 	msg.AddString("detail", detail.c_str());
+	fStatusTarget.SendMessage(&msg);
+}
+
+void
+RadioPlayer::EmitReconnecting(const std::string& stationName,
+	const std::string& reason, int32 attempt, int32 retryIn)
+{
+	BMessage msg(kStatusMessage);
+	msg.AddInt32("state", static_cast<int32>(kConnecting));
+	msg.AddString("station", stationName.c_str());
+	msg.AddString("detail", reason.c_str());
+	msg.AddBool("reconnecting", true);
+	msg.AddInt32("attempt", attempt);
+	msg.AddInt32("retry_in", retryIn);
 	fStatusTarget.SendMessage(&msg);
 }
 
@@ -489,8 +555,25 @@ RadioPlayer::TeardownThreadEntry(void* cookie)
 void
 RadioPlayer::Play(const Station& station)
 {
+	{
+		BAutolock lock(fMutex);
+		fStation = station;
+		fActive = true;
+		fHasPlayed = false;
+		fAttempt = 0;
+		fRetryAt = 0;
+	}
+	StartSession(station, false, 0);
+}
+
+void
+RadioPlayer::StartSession(const Station& station, bool reconnecting,
+	int32 attempt)
+{
 	SessionPtr session(new Session());
 	session->stationName = station.name;
+	session->owner = this;
+	session->station = station;
 
 	SessionPtr old;
 	uint64 generation;
@@ -500,11 +583,15 @@ RadioPlayer::Play(const Station& station)
 		fSession = session;
 		generation = ++fGeneration;
 	}
+	session->generation = generation;
 	if (old)
 		old->RequestStop();
 	DetachTeardown(old);
 
-	EmitStatus(kConnecting, station.name, "");
+	if (reconnecting)
+		EmitReconnecting(station.name, "", attempt, 0);
+	else
+		EmitStatus(kConnecting, station.name, "");
 
 	SessionPtr* sessionHolder = new SessionPtr(session);
 	SetupArgs* args = new SetupArgs(this, sessionHolder, station, generation);
@@ -513,7 +600,7 @@ RadioPlayer::Play(const Station& station)
 	if (t < 0) {
 		delete sessionHolder;
 		delete args;
-		EmitStatus(kError, station.name, "failed to start setup thread");
+		SetupFailed(generation, station.name, "failed to start setup thread");
 		return;
 	}
 	resume_thread(t);
@@ -523,17 +610,156 @@ void
 RadioPlayer::Stop()
 {
 	SessionPtr old;
+	bool wasActive;
 	{
 		BAutolock lock(fMutex);
 		old = fSession;
 		fSession.Reset();
 		++fGeneration;
+		wasActive = fActive;
+		fActive = false;
+		fRetryAt = 0;
 	}
 	if (old) {
 		old->RequestStop();
 		DetachTeardown(old);
-		EmitStatus(kStopped, "", "");
 	}
+	if (old || wasActive)
+		EmitStatus(kStopped, "", "");
+}
+
+void
+RadioPlayer::NetworkChanged()
+{
+	BAutolock lock(fMutex);
+	if (!fActive || fRetryAt == 0)
+		return;
+	// give DHCP and the route a moment
+	bigtime_t soon = system_time() + 1000000;
+	if (fRetryAt > soon) {
+		fRetryAt = soon;
+		syslog(LOG_INFO, "rworldradio: network changed, reconnecting now");
+	}
+}
+
+/*!	Marks the session as playing - from now on a stall is a lost stream -
+	unless it has been replaced meanwhile. Returns whether it is current.
+*/
+bool
+RadioPlayer::MarkPlaying(SessionPtr session, uint64 generation)
+{
+	BAutolock lock(fMutex);
+	if (generation != fGeneration)
+		return false;
+	bigtime_t now = system_time();
+	fHasPlayed = true;
+	fPlayingSince = now;
+	atomic_set64(&session->lastAudio, now);
+	atomic_set(&session->playing, 1);
+	return true;
+}
+
+/*!	A connection attempt failed. The first one for a station the user just
+	picked is an error; one to get a station back that has played is just
+	another lost connection, tried again after the backoff.
+*/
+void
+RadioPlayer::SetupFailed(uint64 generation, const std::string& stationName,
+	const std::string& detail)
+{
+	bool reconnect;
+	{
+		BAutolock lock(fMutex);
+		if (generation != fGeneration)
+			return;
+		reconnect = fHasPlayed && fActive;
+		if (!reconnect) {
+			fActive = false;
+			fRetryAt = 0;
+		}
+	}
+	if (reconnect)
+		ConnectionLost(generation, detail);
+	else
+		EmitStatus(kError, stationName, detail);
+}
+
+/*!	The session of this generation lost its stream, or could not get it
+	back: tear it down and schedule the next try.
+*/
+void
+RadioPlayer::ConnectionLost(uint64 generation, const std::string& reason)
+{
+	SessionPtr old;
+	std::string name;
+	int32 attempt;
+	int32 delay;
+	{
+		BAutolock lock(fMutex);
+		if (generation != fGeneration || !fActive)
+			return;
+		old = fSession;
+		fSession.Reset();
+		++fGeneration;
+		attempt = ++fAttempt;
+		delay = BackoffSeconds(attempt);
+		fRetryAt = system_time() + (bigtime_t)delay * 1000000;
+		name = fStation.name;
+	}
+	if (old) {
+		old->RequestStop();
+		DetachTeardown(old);
+	}
+	syslog(LOG_INFO, "rworldradio: connection lost (%s), reconnect %d in %d s",
+		reason.c_str(), (int)attempt, (int)delay);
+	EmitReconnecting(name, reason, attempt, delay);
+}
+
+status_t
+RadioPlayer::WatchThreadEntry(void* cookie)
+{
+	RadioPlayer* self = static_cast<RadioPlayer*>(cookie);
+	while (atomic_get(&self->fQuit) == 0) {
+		snooze(200000);
+		self->Watch();
+	}
+	return B_OK;
+}
+
+void
+RadioPlayer::Watch()
+{
+	// decide under the lock, act without it: both actions send messages
+	// to the window, whose thread takes this lock for the level meter
+	enum { kNothing, kRetry, kLost } action = kNothing;
+	Station station;
+	int32 attempt = 0;
+	uint64 generation = 0;
+	{
+		BAutolock lock(fMutex);
+		if (!fActive)
+			return;
+		bigtime_t now = system_time();
+		if (fRetryAt != 0) {
+			if (now >= fRetryAt) {
+				fRetryAt = 0;
+				action = kRetry;
+				station = fStation;
+				attempt = fAttempt;
+			}
+		} else if (fSession && atomic_get(&fSession->playing) != 0) {
+			if (fAttempt > 0 && now - fPlayingSince > kSteadyTime)
+				fAttempt = 0;
+			if (now - atomic_get64(&fSession->lastAudio) > kStallTimeout) {
+				action = kLost;
+				generation = fGeneration;
+			}
+		}
+	}
+	if (action == kRetry)
+		StartSession(station, true, attempt);
+	else if (action == kLost)
+		ConnectionLost(generation, "no audio from the station");
 }
 
 status_t
@@ -565,7 +791,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 		NetworkFetch::Result resolved = NetworkFetch::Get(streamUrl);
 		if (!resolved.ok) {
 			if (IsCurrent(generation)) {
-				EmitStatus(kError, station.name,
+				SetupFailed(generation, station.name,
 					"could not resolve TuneIn stream: " + resolved.error);
 			}
 			return;
@@ -596,7 +822,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 			delete session->httpIo;
 			session->httpIo = NULL;
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, detail);
+				SetupFailed(generation, station.name, detail);
 			return;
 		}
 
@@ -629,7 +855,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 
 		if (decErr != B_OK) {
 			if (IsCurrent(generation)) {
-				EmitStatus(kError, station.name, detected == StreamSniffer::kUnknown
+				SetupFailed(generation, station.name, detected == StreamSniffer::kUnknown
 					? "unrecognised audio format (embedded decoders handle "
 						"MP3 and AAC)"
 					: "could not decode audio stream");
@@ -647,20 +873,17 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 		size_t second = (size_t)format.frame_rate * session->frameSize;
 		if (session->frameSize == 0 || second == 0) {
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, "could not decode audio stream");
+				SetupFailed(generation, station.name, "could not decode audio stream");
 			return;
 		}
 		session->pcmSize = 6 * second;
 		session->prebuffer = second * 3 / 2;
 		session->pcm = new uint8[session->pcmSize];
-		session->owner = this;
-		session->generation = generation;
-		session->station = station;
 		session->decodeThread = spawn_thread(&RadioPlayer::DecodeThreadEntry,
 			"radio-decode", B_DISPLAY_PRIORITY, session.Get());
 		if (session->decodeThread < 0) {
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, "could not start the decoder");
+				SetupFailed(generation, station.name, "could not start the decoder");
 			return;
 		}
 		resume_thread(session->decodeThread);
@@ -670,7 +893,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 		if (player->InitCheck() != B_OK) {
 			delete player;
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, "could not open audio output");
+				SetupFailed(generation, station.name, "could not open audio output");
 			return;
 		}
 		session->soundPlayer = player;
@@ -681,7 +904,8 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 		player->SetVolume(1.0);
 		player->Start();
 		player->SetHasData(true);
-		EmitStatus(kPlaying, station.name, "");
+		if (MarkPlaying(session, generation))
+			EmitStatus(kPlaying, station.name, "");
 		return;
 	}
 #endif // RWORLDRADIO_EMBEDDED_MP3
@@ -704,7 +928,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 			delete session->hlsIo;
 			session->hlsIo = NULL;
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, detail);
+				SetupFailed(generation, station.name, detail);
 			return;
 		}
 		session->mediaFile = new BMediaFile(session->hlsIo);
@@ -724,7 +948,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 			delete session->httpIo;
 			session->httpIo = NULL;
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, detail);
+				SetupFailed(generation, station.name, detail);
 			return;
 		}
 		session->mediaFile = new BMediaFile(session->httpIo);
@@ -742,7 +966,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 #endif
 		if (!url.IsValid()) {
 			if (IsCurrent(generation))
-				EmitStatus(kError, station.name, "invalid stream URL");
+				SetupFailed(generation, station.name, "invalid stream URL");
 			return;
 		}
 		session->mediaFile = new BMediaFile(url);
@@ -753,7 +977,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 		snprintf(detail, sizeof(detail), "stream format error: %s (0x%08lx)",
 			strerror(initErr), (long)initErr);
 		if (IsCurrent(generation))
-			EmitStatus(kError, station.name, detail);
+			SetupFailed(generation, station.name, detail);
 		return;
 	}
 
@@ -778,7 +1002,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 	}
 	if (track == NULL) {
 		if (IsCurrent(generation))
-			EmitStatus(kError, station.name, "no audio track in stream");
+			SetupFailed(generation, station.name, "no audio track in stream");
 		return;
 	}
 	session->track = track;
@@ -789,7 +1013,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 	status_t decErr = track->DecodedFormat(&requested);
 	if (decErr != B_OK) {
 		if (IsCurrent(generation))
-			EmitStatus(kError, station.name, "audio decoder negotiation failed");
+			SetupFailed(generation, station.name, "audio decoder negotiation failed");
 		return;
 	}
 
@@ -799,7 +1023,7 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 	if (player->InitCheck() != B_OK) {
 		delete player;
 		if (IsCurrent(generation))
-			EmitStatus(kError, station.name, "could not open audio output");
+			SetupFailed(generation, station.name, "could not open audio output");
 		return;
 	}
 	session->soundPlayer = player;
@@ -811,7 +1035,8 @@ RadioPlayer::RunSetup(SessionPtr session, Station station, uint64 generation)
 	player->Start();
 	player->SetHasData(true);
 
-	EmitStatus(kPlaying, station.name, "");
+	if (MarkPlaying(session, generation))
+		EmitStatus(kPlaying, station.name, "");
 }
 
 void
@@ -887,6 +1112,9 @@ RadioPlayer::PlayBufferProc(void* cookie, void* buffer, size_t size,
 	if (producedBytes < size)
 		memset(static_cast<char*>(buffer) + producedBytes, 0, size - producedBytes);
 
+	if (producedBytes > 0)
+		atomic_set64(&session->lastAudio, system_time());
+
 	size_t producedSamples = producedBytes / sampleSize;
 	atomic_set(&session->levelBits,
 		FloatToBits(PeakLevel(buffer, producedSamples, format.format)));
@@ -912,7 +1140,7 @@ WaitOn(pthread_cond_t* cond, pthread_mutex_t* lock, bigtime_t timeout)
 
 /*!	Decodes the stream into the session's PCM ring, as far ahead as the ring
 	allows. When the station ends the stream (or the connection dies), plays
-	the station again: a radio should not just fall silent.
+	the station again (ConnectionLost): a radio should not just fall silent.
 */
 status_t
 RadioPlayer::DecodeThreadEntry(void* cookie)
@@ -962,15 +1190,12 @@ RadioPlayer::DecodeThreadEntry(void* cookie)
 	if (atomic_get(&session->stop) != 0)
 		return B_OK;
 
-	syslog(LOG_INFO, "rworldradio: stream ended, connecting again");
-	// a station that keeps failing at once is not hammered
-	bigtime_t pause = system_time() - started < 10000000 ? 3000000 : 500000;
-	for (bigtime_t waited = 0; waited < pause
-			&& atomic_get(&session->stop) == 0; waited += 100000)
-		snooze(100000);
-	RadioPlayer* owner = session->owner;
-	if (atomic_get(&session->stop) == 0 && owner->IsCurrent(session->generation))
-		owner->Play(session->station);
+	// the station ended the stream or the connection died: get it back
+	// (ConnectionLost backs off, so a station that keeps failing at once
+	// is not hammered)
+	syslog(LOG_INFO, "rworldradio: stream ended after %d s",
+		(int)((system_time() - started) / 1000000));
+	session->owner->ConnectionLost(session->generation, "the stream ended");
 #endif
 	return B_OK;
 }

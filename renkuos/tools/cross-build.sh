@@ -70,7 +70,7 @@ sources() {
 
 # Same list as the makefile's SRCS. One line: it is expanded inside the
 # container's sh -c script, where a newline would split the for loop.
-SRCS="main App MainWindow LevelMeterView RadioPlayer StationCache NetworkFetch DataSetRepository JsonValue M3u8Parser TsDemuxer HlsAdapterIO HttpAudioIO HttpClient"
+SRCS="main App MainWindow Favorites LevelMeterView RadioPlayer StationCache NetworkFetch DataSetRepository JsonValue M3u8Parser TsDemuxer HlsAdapterIO HttpAudioIO HttpClient"
 CXXFLAGS="-O2 -Wall -Wno-multichar -std=c++11 -D_GLIBCXX_USE_CXX11_ABI=1 -DHAIKU_HAS_OPENSSL"
 
 mkdir -p "$OUT"
