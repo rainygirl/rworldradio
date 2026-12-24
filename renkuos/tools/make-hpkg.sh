@@ -16,8 +16,11 @@
 #   data/deskbar/menu/Applications/RWorldRadio     -> the program
 #   documentation/packages/rworldradio/            README*.md, LICENSE, notices
 #
-# and no file attributes: the program's signature, name and icon are its
-# resources, and pkgman installs it read-only, so mimeset is not needed.
+# and file attributes on the program only: its resources as attributes and
+# BEOS:TYPE, what mimeset gives it on RenkuOS. Without BEOS:TYPE, Tracker
+# and Deskbar show the generic program icon although the icon is among the
+# resources, and pkgman installs the program read-only, so nothing can add
+# them later.
 #
 #   COMPRESSION    package heap compression, default zlib (as the published
 #                  packages; zstd heaps once had trouble on the arm64 kernel)
@@ -110,8 +113,8 @@ COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -C "$D" . \
 # attributes of deleted files: a new file that gets such an inode would carry
 # a stranger's BEOS:TYPE into the package. So the tool runs with a private
 # copy of its libraries whose emulation uses an empty directory of this run:
-# the package carries no file attributes, and the shared database is neither
-# read nor changed. The path in the library is replaced by one of the same
+# only the attributes given here go into the package, and the shared
+# database is neither read nor changed. The path in the library is replaced by one of the same
 # length.
 docker exec -i "$CONTAINER" sh -s "$(dirname "$PACKAGE_TOOL")/../../../../lib" "$REMOTE" <<'EOS'
 set -e
@@ -125,10 +128,17 @@ EOS
 docker exec "$CONTAINER" sh -c "
 	set -e
 	export LD_LIBRARY_PATH='$REMOTE/lib'
-	cd '$REMOTE/root' && '$PACKAGE_TOOL' create -q -z $COMPRESSION '../$FILE'
-	if '$PACKAGE_TOOL' list -a '../$FILE' | grep -q '^ *<'; then
-		echo 'the package has file attributes:' >&2
-		'$PACKAGE_TOOL' list -a '../$FILE' | grep -B1 '^ *<' >&2; exit 1
-	fi"
+	T=\$(dirname '$PACKAGE_TOOL')/..
+	cd '$REMOTE/root'
+	\$T/resattr/resattr -O -o apps/RWorldRadio/RWorldRadio apps/RWorldRadio/RWorldRadio
+	\$T/settype -t application/x-vnd.Be-elfexecutable apps/RWorldRadio/RWorldRadio
+	'$PACKAGE_TOOL' create -q -z $COMPRESSION '../$FILE'
+	others=\$('$PACKAGE_TOOL' list -a '../$FILE' | grep -B1 '^ *<' | grep -v '^ *<' | grep -v '^--' | grep -v '^ *RWorldRadio  *[0-9]' || true)
+	if [ -n \"\$others\" ]; then
+		echo 'files other than the program have attributes:' >&2
+		echo \"\$others\" >&2; exit 1
+	fi
+	'$PACKAGE_TOOL' list -a '../$FILE' | grep -q 'BEOS:TYPE' \
+		|| { echo 'the program has no BEOS:TYPE' >&2; exit 1; }"
 docker cp "$CONTAINER:$REMOTE/$FILE" "$HERE/dist/$FILE"
 echo "$HERE/dist/$FILE"
