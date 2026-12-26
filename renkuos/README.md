@@ -1,8 +1,8 @@
-# <img src="icon.png" width="32" height="32" alt=""> R World Radio for RenkuOS (HaikuOS)
+# <img src="icon.png" width="32" height="32" alt=""> R WorldRadio for RenkuOS (HaikuOS)
 
 English · [한국어](README.ko.md)
 
-![R World Radio on RenkuOS](screenshot.png)
+![R WorldRadio on RenkuOS](screenshot.png)
 
 Native internet radio player for RenkuOS (HaikuOS), on x86_gcc2, x86_64 and
 arm64.
@@ -23,7 +23,7 @@ toolchain, so the package is named `rworldradio_x86`:
 pkgman install rworldradio_x86
 ```
 
-It appears in Deskbar's **Applications** menu as **RWorldRadio**.
+It appears in Deskbar's **Applications** menu as **R WorldRadio**.
 
 If `pkgman add-repo` fails with `Operation not supported`, the network kit of
 that image has no TLS; use `http://` instead of `https://`.

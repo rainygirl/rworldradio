@@ -2,7 +2,7 @@
 # Cross-compile rworldradio for x86_64, arm64 or the x86_gcc2 hybrid's x86
 # secondary architecture on a workstation with Docker, producing
 # dist/<arch>/rworldradio with its resources (src/app.rdef) attached - the
-# program tools/make-hpkg.sh packages as apps/RWorldRadio/RWorldRadio.
+# program tools/make-hpkg.sh packages as "apps/R WorldRadio/R WorldRadio".
 # Nothing has to run on Haiku itself (x86_gcc2 can also still be built
 # natively with `setarch x86 make`). All builds use a RenkuOS build tree
 # inside a local Docker container, gcc 13:

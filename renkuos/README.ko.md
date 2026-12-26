@@ -1,8 +1,8 @@
-# <img src="icon.png" width="32" height="32" alt=""> R World Radio for RenkuOS (HaikuOS)
+# <img src="icon.png" width="32" height="32" alt=""> R WorldRadio for RenkuOS (HaikuOS)
 
 [English](README.md) · 한국어
 
-![RenkuOS에서 실행한 R World Radio](screenshot.png)
+![RenkuOS에서 실행한 R WorldRadio](screenshot.png)
 
 RenkuOS (HaikuOS) 네이티브 인터넷 라디오 플레이어입니다. x86_gcc2, x86_64,
 arm64를 지원합니다.
@@ -23,7 +23,7 @@ pkgman install rworldradio
 pkgman install rworldradio_x86
 ```
 
-Deskbar의 **Applications** 메뉴에 **RWorldRadio**로 나타납니다.
+Deskbar의 **Applications** 메뉴에 **R WorldRadio**로 나타납니다.
 
 `pkgman add-repo`가 `Operation not supported`로 실패하면 그 이미지의 네트워크
 킷에 TLS가 없는 것입니다. `https://` 대신 `http://`를 쓰세요.

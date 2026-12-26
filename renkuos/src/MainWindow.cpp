@@ -280,7 +280,7 @@ MatchesFilter(const std::string& haystack, const std::string& lowerNeedle)
 
 MainWindow::MainWindow()
 	:
-	BWindow(BRect(80, 80, 780, 580), "R World Radio", B_TITLED_WINDOW,
+	BWindow(BRect(80, 80, 780, 580), "R WorldRadio", B_TITLED_WINDOW,
 		B_ASYNCHRONOUS_CONTROLS),
 	fCountryListView(NULL),
 	fStationListView(NULL),

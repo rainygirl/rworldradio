@@ -11,9 +11,9 @@
 # requiring the _x86 libraries) with the Linux build of RenkuOS's
 # `package` tool in a container. The package holds
 #
-#   apps/RWorldRadio/RWorldRadio                   the program
-#   apps/RWorldRadio/data/                         countries.json, countries/
-#   data/deskbar/menu/Applications/RWorldRadio     -> the program
+#   apps/R WorldRadio/R WorldRadio                 the program
+#   apps/R WorldRadio/data/                        countries.json, countries/
+#   data/deskbar/menu/Applications/R WorldRadio    -> the program
 #   documentation/packages/rworldradio/            README*.md, LICENSE, notices
 #
 # and file attributes on the program only: its resources as attributes and
@@ -72,18 +72,22 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rworldradio-hpkg.XXXXXX")"
 REMOTE="/tmp/rworldradio-hpkg.$$"
 trap 'rm -rf "$STAGE"; docker exec "$CONTAINER" rm -rf "$REMOTE" 2> /dev/null' EXIT
 
+# The name Tracker and Deskbar show. Up to 1.0.2 it was RWorldRadio; the
+# signature, the package name and the settings and data directories
+# (~/config/settings/RWorldRadio, non-packaged/data/RWorldRadio) keep that.
+APP="R WorldRadio"
 D="$STAGE/root"
-mkdir -p "$D/apps/RWorldRadio" "$D/data/deskbar/menu/Applications" \
+mkdir -p "$D/apps/$APP" "$D/data/deskbar/menu/Applications" \
 	"$D/documentation/packages/$NAME"
-cp "$BIN" "$D/apps/RWorldRadio/RWorldRadio"
+cp "$BIN" "$D/apps/$APP/$APP"
 ( cd "$DATA" && COPYFILE_DISABLE=1 tar --no-xattrs -cf - countries.json countries ) \
-	| ( mkdir -p "$D/apps/RWorldRadio/data" && cd "$D/apps/RWorldRadio/data" && tar xf - )
-ln -s ../../../../apps/RWorldRadio/RWorldRadio "$D/data/deskbar/menu/Applications/RWorldRadio"
+	| ( mkdir -p "$D/apps/$APP/data" && cd "$D/apps/$APP/data" && tar xf - )
+ln -s "../../../../apps/$APP/$APP" "$D/data/deskbar/menu/Applications/$APP"
 cp "$HERE"/README*.md "$HERE/LICENSE" "$HERE/THIRD-PARTY-NOTICES.md" \
 	"$D/documentation/packages/$NAME/"
 find "$D" -type d -exec chmod 755 {} +
 find "$D" -type f -exec chmod 644 {} +
-chmod 755 "$D/apps/RWorldRadio/RWorldRadio"
+chmod 755 "$D/apps/$APP/$APP"
 
 # For x86 the package is the secondary architecture's: named rworldradio_x86,
 # providing rworldradio too, and needing the _x86 system and OpenSSL.
@@ -130,10 +134,10 @@ docker exec "$CONTAINER" sh -c "
 	export LD_LIBRARY_PATH='$REMOTE/lib'
 	T=\$(dirname '$PACKAGE_TOOL')/..
 	cd '$REMOTE/root'
-	\$T/resattr/resattr -O -o apps/RWorldRadio/RWorldRadio apps/RWorldRadio/RWorldRadio
-	\$T/settype -t application/x-vnd.Be-elfexecutable apps/RWorldRadio/RWorldRadio
+	\$T/resattr/resattr -O -o 'apps/$APP/$APP' 'apps/$APP/$APP'
+	\$T/settype -t application/x-vnd.Be-elfexecutable 'apps/$APP/$APP'
 	'$PACKAGE_TOOL' create -q -z $COMPRESSION '../$FILE'
-	others=\$('$PACKAGE_TOOL' list -a '../$FILE' | grep -B1 '^ *<' | grep -v '^ *<' | grep -v '^--' | grep -v '^ *RWorldRadio  *[0-9]' || true)
+	others=\$('$PACKAGE_TOOL' list -a '../$FILE' | grep -B1 '^ *<' | grep -v '^ *<' | grep -v '^--' | grep -v '^ *$APP  *[0-9]' || true)
 	if [ -n \"\$others\" ]; then
 		echo 'files other than the program have attributes:' >&2
 		echo \"\$others\" >&2; exit 1

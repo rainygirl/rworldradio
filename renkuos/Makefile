@@ -22,7 +22,7 @@ SRCS = \
 
 # app_signature, app_name_catalog_entry (mimeset turns it into the SYS:NAME
 # attribute, which is the name Deskbar's Applications menu sorts and shows -
-# "RWorldRadio") and the app icon - see src/app.rdef.
+# "R WorldRadio") and the app icon - see src/app.rdef.
 RDEFS = src/app.rdef
 RSRCS =
 

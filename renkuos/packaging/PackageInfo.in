@@ -2,7 +2,7 @@ name		rworldradio
 version		@VERSION@
 architecture	@ARCH@
 summary		"Internet radio player with a bundled worldwide station list"
-description	"R World Radio is a native BeAPI internet radio player. It ships its own station dataset grouped by country and plays streams in-process, including HLS and MPEG-TS sources."
+description	"R WorldRadio is a native BeAPI internet radio player. It ships its own station dataset grouped by country and plays streams in-process, including HLS and MPEG-TS sources."
 packager	"RENKU <renku@localhost>"
 vendor		"RENKU"
 copyrights {

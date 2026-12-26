@@ -1,19 +1,19 @@
 resource app_signature "application/x-vnd.RWorldRadio-Radio";
 
-resource app_name_catalog_entry "x-vnd.RWorldRadio-Radio:System name:RWorldRadio";
+resource app_name_catalog_entry "x-vnd.RWorldRadio-Radio:System name:R WorldRadio";
 
 resource app_version {
 	major	= 1,
 	middle	= 0,
-	minor	= 2,
+	minor	= 3,
 
 	/* 0 = development	1 = alpha		2 = beta
 	   3 = gamma		4 = golden master	5 = final */
 	variety	 = 0,
 	internal = 0,
 
-	short_info = "R World Radio",
-	long_info = "R World Radio - internet radio player for Haiku, "
+	short_info = "R WorldRadio",
+	long_info = "R WorldRadio - internet radio player for Haiku, "
 		"streaming stations from radio-browser and TuneIn"
 };
 

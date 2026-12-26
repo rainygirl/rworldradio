@@ -15,7 +15,7 @@
 # after restarting Deskbar itself (`quit application/x-vnd.Be-TSKB`) - a
 # full reboot was required the first time this directory was created. A
 # plain rebuild after that first reboot does not require another one, AS
-# LONG AS the RWorldRadio symlink itself is left untouched - re-running
+# LONG AS the "R WorldRadio" symlink itself is left untouched - re-running
 # `ln -sf` on it (even pointing at the exact same target path) unlinks and
 # recreates it with a new inode, which was observed to un-merge it from the
 # read-only view again until the next reboot. So this script only touches
@@ -45,10 +45,12 @@ DESKBAR_APPS_DIR=/boot/system/non-packaged/data/deskbar/menu/Applications
 mkdir -p "$DESKBAR_APPS_DIR"
 mkdir -p ~/config/non-packaged/data
 
-DESKBAR_LINK="$DESKBAR_APPS_DIR/RWorldRadio"
+DESKBAR_LINK="$DESKBAR_APPS_DIR/R WorldRadio"
 if [ "$(readlink "$DESKBAR_LINK" 2>/dev/null)" != "$BINARY" ]; then
 	ln -sf "$BINARY" "$DESKBAR_LINK"
 fi
+# The menu entry was called RWorldRadio up to 1.0.2.
+rm -f "$DESKBAR_APPS_DIR/RWorldRadio"
 
 DATA_LINK=~/config/non-packaged/data/RWorldRadio
 if [ "$(readlink "$DATA_LINK" 2>/dev/null)" != "$DATA_DIR" ]; then
@@ -56,11 +58,11 @@ if [ "$(readlink "$DATA_LINK" 2>/dev/null)" != "$DATA_DIR" ]; then
 fi
 
 echo "Installed:"
-echo "  $DESKBAR_APPS_DIR/RWorldRadio -> $BINARY"
+echo "  $DESKBAR_APPS_DIR/R WorldRadio -> $BINARY"
 echo "  ~/config/non-packaged/data/RWorldRadio -> $DATA_DIR"
 echo
-if [ -e /boot/system/data/deskbar/menu/Applications/RWorldRadio ]; then
-	echo "R World Radio should now appear in Deskbar's Applications menu."
+if [ -e "/boot/system/data/deskbar/menu/Applications/R WorldRadio" ]; then
+	echo "R WorldRadio should now appear in Deskbar's Applications menu."
 else
 	echo "NOTE: if this is the first time installing, you likely need to"
 	echo "reboot once before it shows up in Deskbar's Applications menu -"
